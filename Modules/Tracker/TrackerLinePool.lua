@@ -48,7 +48,8 @@ local LSM30 = LibStub and LibStub("LibSharedMedia-3.0", true)
 
 local linePoolSize = 250
 local lineIndex = 0
-local buttonPoolSize = 25
+-- 255: the largest quest log a server can set (WHE F-135, GetQuestLogCapacity); secure buttons can't be made in combat, so make them all up front
+local buttonPoolSize = GetQuestLogCapacity and 255 or 25
 local buttonIndex = 0
 local linePool = {}
 local buttonPool = {}
@@ -486,7 +487,7 @@ function TrackerLinePool.Initialize(questFrame)
     end
 
     -- create buttonPool for quest items
-    for i = 1, C_QuestLog.GetMaxNumQuestsCanAccept() do
+    for i = 1, buttonPoolSize do
         local buttonName = "Questie_ItemButton" .. i
         local btn = CreateFrame("Button", buttonName, UIParent, "SecureActionButtonTemplate")
         local cooldown = CreateFrame("Cooldown", nil, btn, "CooldownFrameTemplate")

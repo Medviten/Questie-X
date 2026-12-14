@@ -521,7 +521,8 @@ cLog.GetQuestObjectives = function(questID, questLogIndex)
     end
     
     cLog.GetMaxNumQuestsCanAccept = function()
-        return MAX_QUESTLOG_QUESTS
+        -- clients with WHE's F-135 patch report the server's quest log size (Quests.LogSize)
+        return GetQuestLogCapacity and GetQuestLogCapacity() or MAX_QUESTLOG_QUESTS
     end
     
     cLog.IsOnQuest = function(questId)
