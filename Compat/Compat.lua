@@ -1816,7 +1816,12 @@ function QuestieCompat.QuestieEventHandler_RegisterLateEvents()
 
     if Questie.db.profile.nameplateEnabled then
         QuestieNameplate.UpdateNameplate = QuestieCompat.UpdateNameplate
-        hooksecurefunc(QuestieQuest, "GetAllQuestIds", QuestieCompat.UpdateNameplate)
+        -- A Lua wrapper, not hooksecurefunc: its C frame would stop GetAllQuestIds from yielding in Questie's init
+        local getAllQuestIds = QuestieQuest.GetAllQuestIds
+        QuestieQuest.GetAllQuestIds = function(...)
+            getAllQuestIds(...)
+            QuestieCompat.UpdateNameplate()
+        end
         hooksecurefunc(QuestieTooltips, "RegisterObjectiveTooltip",
             QuestieCompat.QuestieTooltips_RegisterObjectiveTooltip)
 
