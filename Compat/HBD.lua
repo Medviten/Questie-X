@@ -778,10 +778,11 @@ local Enum = {
 
 local worldmapWidth, worldmapHeight
 
-local function HandleWorldMapPin(icon, data)
+local function HandleWorldMapPin(icon, data, uiMapID)
     if not WorldMapFrame:IsVisible() then return end
 
-    local uiMapID = QuestieCompat.GetCurrentUiMapID()
+    -- UpdateWorldMap passes it: once per map update, not once per pin
+    uiMapID = uiMapID or QuestieCompat.GetCurrentUiMapID()
 
     -- check for a valid map
     if not uiMapID then return end
@@ -896,13 +897,14 @@ local function UpdateWorldMap()
     worldmapHeight = WorldMapButton:GetHeight()*scale
 
     local mapScale = QuestieMap.GetScaleValue()
+    local uiMapID = QuestieCompat.GetCurrentUiMapID()
 
     for icon, data in pairs(worldmapPins) do
         icon:Hide()
         --icon:ClearAllPoints()
 
         QuestieMap.utils:RescaleIcon(icon, mapScale)
-        HandleWorldMapPin(icon, data)
+        HandleWorldMapPin(icon, data, uiMapID)
     end
 end
 pins.UpdateWorldMap = UpdateWorldMap

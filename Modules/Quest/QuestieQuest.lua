@@ -100,8 +100,8 @@ end
 
 function QuestieQuest:ToggleNotes(showIcons)
     Questie:Debug(Questie.DEBUG_DEVELOP, "[QuestieQuest:ToggleNotes] showIcons:", showIcons)
-    QuestieQuest:GetAllQuestIds() -- add notes that weren't added from previous hidden state
-
+    -- No GetAllQuestIds here: notes are drawn while hidden too (FakeHide), so it only drew every quest's notes again,
+    -- a second or more with a big quest log, and left the old pins behind (thousands more on each toggle)
     if showIcons then
         _QuestieQuest:ShowQuestIcons()
         _QuestieQuest:ShowManualIcons()
