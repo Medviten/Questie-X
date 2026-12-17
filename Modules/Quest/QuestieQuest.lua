@@ -998,16 +998,33 @@ function QuestieQuest:SetObjectivesDirty(questId)
 end
 
 --Run this if you want to update the entire table
-function QuestieQuest:GetAllQuestIds()
+-- yieldInCoroutine: pause between quests once ~8 ms are spent, when running in a coroutine (Questie's init).
+-- A full quest log (255 slots) took ~0.7 s in one frame.
+function QuestieQuest:GetAllQuestIds(yieldInCoroutine)
     Questie:Debug(Questie.DEBUG_DEVELOP, "[QuestieQuest] Getting all quests")
 
     QuestiePlayer.currentQuestlog = {}
 
-    local questId, data = next(QuestLogCache.questLog_DO_NOT_MODIFY)
-    while questId do
-        local quest = QuestieDB.GetQuest(questId)
+    -- A snapshot: the quest log may change while paused
+    local questIds = {}
+    for id in pairs(QuestLogCache.questLog_DO_NOT_MODIFY) do
+        questIds[#questIds + 1] = id
+    end
+    local canYield = yieldInCoroutine and coroutine.running()
+    local sliceStart = debugprofilestop()
 
-        if not quest then
+    for index = 1, #questIds do
+        if canYield and debugprofilestop() - sliceStart > 8 then
+            coroutine.yield()
+            sliceStart = debugprofilestop()
+        end
+        local questId = questIds[index]
+        local data = QuestLogCache.questLog_DO_NOT_MODIFY[questId]
+        local quest = data and QuestieDB.GetQuest(questId)
+
+        if not data then
+            -- Left the quest log while paused
+        elseif not quest then
             if not Questie._sessionWarnings[questId] then
                 if not Questie.IsSoD then
                     Questie:Debug(Questie.DEBUG_CRITICAL, l10n(
@@ -1051,7 +1068,6 @@ function QuestieQuest:GetAllQuestIds()
             Questie:Debug(Questie.DEBUG_INFO, "[QuestieQuest] Adding the quest", questId,
                 QuestiePlayer.currentQuestlog[questId])
         end
-        questId, data = next(QuestLogCache.questLog_DO_NOT_MODIFY, questId)
     end
 
     QuestieCombatQueue:Queue(function()

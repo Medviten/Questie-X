@@ -446,7 +446,7 @@ QuestieInit.Stages[3] = function() -- run as a coroutine
     coYield()
     Townsfolk.PostBoot()
     coYield()
-    QuestieQuest:GetAllQuestIds()
+    QuestieQuest:GetAllQuestIds(true)
 
     -- Initialize the tracker
     coYield()

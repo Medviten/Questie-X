@@ -7,6 +7,7 @@ local worldMapData = QuestieCompat.worldMapData -- table { width, height, left, 
 -- Keep a reference to the real HBD library (if available) so we can fall back to its map data
 -- for maps not present in Questie's UiMapData (e.g., custom Ascension maps).
 local RealHBD
+local globalScanDone = false
 
 -- Try to load the real HBD library under several known names, and if that fails,
 -- scan the global environment for any table that looks like an HBD library (has .mapData).
@@ -18,7 +19,12 @@ local function LoadRealHBD()
             return lib
         end
     end
-    -- Fallback: brute-force global scan for a table with a mapData field
+    -- Fallback: brute-force global scan for a table with a mapData field, once: callers retry on every coordinate
+    -- lookup in a zone without map data, and each scan of _G took ~17 ms (login pin draws stalled for up to 0.8 s).
+    if globalScanDone then
+        return RealHBD
+    end
+    globalScanDone = true
     -- Use pcall protection because Ascension's client may have protected globals.
     local ok, _ = pcall(function()
         for _, v in pairs(_G) do

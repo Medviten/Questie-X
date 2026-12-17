@@ -52,6 +52,12 @@ local driverFrame = nil
 local sortedTargets = {}
 local hasManualTarget = false
 
+-- Nearest target found so far by the running scan (UpdateNearestTargets), and the periodic scan's coroutine:
+-- it scans for at most ARROW_SCAN_BUDGET_MS per frame, so a large quest log no longer stalls the game once a second.
+local scanBest = nil
+local scanCo = nil
+local ARROW_SCAN_BUDGET_MS = 4
+
 -- Shared context written by UpdateNearestTargets, read by hoisted helpers.
 -- Avoids closure allocation on every call.
 local _arrow_playerX, _arrow_playerY, _arrow_playerInstance
@@ -182,10 +188,6 @@ local function _FormatDistance(dist)
     return string.format("%.1f%s", value, suffix)
 end
 
-local function _SortTargetByDistance(a, b)
-    return a.distance < b.distance
-end
-
 local function _GetUiMapIdForZone(zone)
     if not zone then return nil end
     local cached = _arrow_zoneUiMapCache[zone]
@@ -199,7 +201,12 @@ local function _GetUiMapIdForZone(zone)
 end
 
 local function _AddArrowTarget(x, y, uiMapId, title, questLevel, iconPath, worldX, worldY, worldInstance, distance)
-    table.insert(sortedTargets, {
+    -- Keep only the nearest target: the arrow uses sortedTargets[1] alone. A table per spawn, sorted every
+    -- scan, made each 1 s scan stall the game for ~200 ms with a large (255-slot) quest log.
+    if scanBest and scanBest.distance <= distance then
+        return
+    end
+    scanBest = {
         x = x,
         y = y,
         uiMapId = uiMapId,
@@ -210,7 +217,7 @@ local function _AddArrowTarget(x, y, uiMapId, title, questLevel, iconPath, world
         worldY = worldY,
         worldInstance = worldInstance,
         distance = distance,
-    })
+    }
 end
 
 local function _GetArrowStyleKey()
@@ -953,6 +960,20 @@ local function EnsureDriverFrame()
     driverFrame._lastRecalc = 0
 
     driverFrame:SetScript("OnUpdate", function(self)
+        -- The periodic scan runs a few milliseconds per frame (a large quest log took ~200 ms in one go)
+        if scanCo then
+            local ok, err = coroutine.resume(scanCo)
+            if (not ok) or coroutine.status(scanCo) == "dead" then
+                scanCo = nil
+                if not ok then
+                    error(err)
+                end
+                if _IsArrowEnabled() then
+                    QuestieArrow:ShowNearestTarget()
+                end
+            end
+            return
+        end
         local now = GetTime()
         if (self._lastRecalc or 0) + _GetArrowRecalcInterval() < now then
             self._lastRecalc = now
@@ -962,7 +983,9 @@ local function EnsureDriverFrame()
                 end
                 return
             end
-            QuestieArrow:Refresh()
+            scanCo = coroutine.create(function()
+                QuestieArrow:UpdateNearestTargets(ARROW_SCAN_BUDGET_MS)
+            end)
         end
     end)
 end
@@ -995,65 +1018,106 @@ local function _GetCompleteIconType(quest)
     return iconType
 end
 
-local function _CollectFinisherSpawns(finisher, quest)
-    if not finisher then return end
+-- Spawn positions converted to world coordinates once (spawns don't move), so the 1 s scan only measures distances.
+-- Flat arrays of SPAWN_FIELDS values per spawn: zone x, zone y, uiMapId, world x, world y, instance, icon.
+-- Keyed weakly by the spawn table they came from; rebuilt when its spawn count changes (the learner adds spawns).
+local spawnCache = setmetatable({}, { __mode = "k" })
+local SPAWN_FIELDS = 7
+local SCAN_YIELD_EVERY = 256
+local scanBudgetMs, scanSliceStart, scanSteps = nil, 0, 0
+
+-- The periodic scan pauses here once its frame budget is spent. Only call it while iterating the cache's own
+-- arrays: a Questie table iterated across a pause could change under the iteration.
+local function _ScanYield()
+    scanSteps = 0
+    if debugprofilestop() - scanSliceStart > scanBudgetMs then
+        coroutine.yield()
+        scanSliceStart = debugprofilestop()
+    end
+end
+
+local function _AddCachedSpawn(list, x, y, uiMapId, icon)
+    local tX, tY, tInst = HBD:GetWorldCoordinatesFromZone(x / 100.0, y / 100.0, uiMapId)
+    if tX and tY and tInst then
+        local n = list.n
+        list[n + 1], list[n + 2], list[n + 3], list[n + 4], list[n + 5], list[n + 6], list[n + 7] =
+            x, y, uiMapId, tX, tY, tInst, icon or false
+        list.n = n + SPAWN_FIELDS
+    end
+end
+
+local function _ScanCachedSpawns(list, quest, icon)
     local pX, pY, pInst = _arrow_playerX, _arrow_playerY, _arrow_playerInstance
-    local autoLogic, pZone, pMap = _arrow_usingAutoLogic, _arrow_playerZoneId, _arrow_playerUiMapId
-    local iconPath = ResolveIconTexture(_GetCompleteIconType(quest))
-    if finisher.spawns then
-        for finisherZone, spawns in pairs(finisher.spawns) do
-            if finisherZone and spawns then
-                for _, coords in ipairs(spawns) do
-                    if coords and coords[1] and coords[2] then
-                        if coords[1] == -1 or coords[2] == -1 then
-                            local dungeonLocation = ZoneDB:GetDungeonLocation(finisherZone)
-                            if dungeonLocation then
-                                for _, value in ipairs(dungeonLocation) do
-                                    local zone = value[1]
-                                    local x = value[2]
-                                    local y = value[3]
-                                    -- Zone filtering disabled (zone ID vs area ID mismatch)
-                                    if true then
-                                        local uiMapId = _GetUiMapIdForZone(zone)
-                                        if uiMapId and x and y then
-                                            local tX, tY, tInst = HBD:GetWorldCoordinatesFromZone(x / 100.0, y / 100.0, uiMapId)
-                                            if tX and tY and tInst then
-                                                local dist = HBD:GetWorldDistance(tInst, pX, pY, tX, tY)
-                                                if dist then
-                                                    if tInst ~= pInst then
-                                                        dist = 500000 + dist * 100
-                                                    end
-                                                    _AddArrowTarget(x, y, uiMapId, quest.name, quest.level, iconPath, tX, tY, tInst, dist)
-                                                end
-                                            end
-                                        end
-                                    end
+    for i = 1, list.n, SPAWN_FIELDS do
+        local tX, tY, tInst = list[i + 3], list[i + 4], list[i + 5]
+        local dX, dY = tX - pX, tY - pY
+        local dist = (dX * dX + dY * dY) ^ 0.5
+        if tInst ~= pInst then
+            dist = 500000 + dist * 100
+        end
+        if (not scanBest) or dist < scanBest.distance then
+            _AddArrowTarget(list[i], list[i + 1], list[i + 2], quest.name, quest.level, icon or list[i + 6] or nil, tX, tY, tInst, dist)
+        end
+        if scanBudgetMs then
+            scanSteps = scanSteps + 1
+            if scanSteps >= SCAN_YIELD_EVERY then
+                _ScanYield()
+            end
+        end
+    end
+end
+
+local function _CountSpawns(spawnsByZone)
+    local count = 0
+    for _, spawns in pairs(spawnsByZone) do
+        if spawns then
+            count = count + #spawns
+        end
+    end
+    return count
+end
+
+local function _GetFinisherCache(finisher)
+    local count = _CountSpawns(finisher.spawns)
+    local list = spawnCache[finisher.spawns]
+    if list and list.count == count then
+        return list
+    end
+    list = { n = 0, count = count }
+    for finisherZone, spawns in pairs(finisher.spawns) do
+        if finisherZone and spawns then
+            for _, coords in ipairs(spawns) do
+                if coords and coords[1] and coords[2] then
+                    if coords[1] == -1 or coords[2] == -1 then
+                        local dungeonLocation = ZoneDB:GetDungeonLocation(finisherZone)
+                        if dungeonLocation then
+                            for _, value in ipairs(dungeonLocation) do
+                                local uiMapId = _GetUiMapIdForZone(value[1])
+                                if uiMapId and value[2] and value[3] then
+                                    _AddCachedSpawn(list, value[2], value[3], uiMapId, nil)
                                 end
                             end
-                        else
-                            -- Zone filtering disabled (same zone ID vs area ID mismatch issue)
-                            if true then
-                                local x = coords[1]
-                                local y = coords[2]
-                                local uiMapId = _GetUiMapIdForZone(finisherZone)
-                                if uiMapId then
-                                    local tX, tY, tInst = HBD:GetWorldCoordinatesFromZone(x / 100.0, y / 100.0, uiMapId)
-                                    if tX and tY and tInst then
-                                        local dist = HBD:GetWorldDistance(tInst, pX, pY, tX, tY)
-                                        if dist then
-                                            if tInst ~= pInst then
-                                                dist = 500000 + dist * 100
-                                            end
-                                            _AddArrowTarget(x, y, uiMapId, quest.name, quest.level, iconPath, tX, tY, tInst, dist)
-                                        end
-                                    end
-                                end
-                            end
+                        end
+                    else
+                        local uiMapId = _GetUiMapIdForZone(finisherZone)
+                        if uiMapId then
+                            _AddCachedSpawn(list, coords[1], coords[2], uiMapId, nil)
                         end
                     end
                 end
             end
         end
+    end
+    spawnCache[finisher.spawns] = list
+    return list
+end
+
+local function _CollectFinisherSpawns(finisher, quest)
+    if not finisher then return end
+    local pX, pY, pInst = _arrow_playerX, _arrow_playerY, _arrow_playerInstance
+    local iconPath = ResolveIconTexture(_GetCompleteIconType(quest))
+    if finisher.spawns then
+        _ScanCachedSpawns(_GetFinisherCache(finisher), quest, iconPath)
     end
     if finisher.waypoints then
         for zone, waypoints in pairs(finisher.waypoints) do
@@ -1081,6 +1145,35 @@ local function _CollectFinisherSpawns(finisher, quest)
     end
 end
 
+local function _GetObjectiveCache(objective)
+    local count = 0
+    for _, spawnData in pairs(objective.spawnList) do
+        if spawnData and spawnData.Spawns then
+            count = count + _CountSpawns(spawnData.Spawns)
+        end
+    end
+    local list = spawnCache[objective.spawnList]
+    if list and list.count == count and list.objectiveIcon == objective.Icon then
+        return list
+    end
+    list = { n = 0, count = count, objectiveIcon = objective.Icon }
+    for _, spawnData in pairs(objective.spawnList) do
+        if spawnData and spawnData.Spawns then
+            local icon = ResolveIconTexture(objective.Icon) or ResolveIconTexture(spawnData.Icon)
+            for zone, spawns in pairs(spawnData.Spawns) do
+                local uiMapId = _GetUiMapIdForZone(zone)
+                if uiMapId then
+                    for _, spawn in pairs(spawns) do
+                        _AddCachedSpawn(list, spawn[1], spawn[2], uiMapId, icon)
+                    end
+                end
+            end
+        end
+    end
+    spawnCache[objective.spawnList] = list
+    return list
+end
+
 local function _CollectObjective(objective, quest)
     if not objective or not objective.spawnList then return end
     if QuestieQuest.ShouldHideObjective(objective) then return end
@@ -1090,82 +1183,32 @@ local function _CollectObjective(objective, quest)
         and objective.Collected >= objective.Needed then
         return
     end
-    local pX, pY, pInst = _arrow_playerX, _arrow_playerY, _arrow_playerInstance
-    local autoLogic, pZone, pMap = _arrow_usingAutoLogic, _arrow_playerZoneId, _arrow_playerUiMapId
-    local debugCollect = Questie and Questie.db and Questie.db.profile and Questie.db.profile.debugArrow
-    if debugCollect then
-        print(string.format("    _CollectObjective: spawnList=%s", objective.spawnList and "yes" or "nil"))
-    end
-    if not objective.spawnList then return end
-    for _, spawnData in pairs(objective.spawnList) do
-        if debugCollect then
-            print(string.format("      spawnData=%s Spawns=%s", spawnData and "yes" or "nil", spawnData and spawnData.Spawns and "yes" or "nil"))
-        end
-        if spawnData and spawnData.Spawns then
-            for zone, spawns in pairs(spawnData.Spawns) do
-                -- Zone filtering is disabled in auto mode because zone IDs and area IDs
-                -- are different systems that don't directly compare. The distance
-                -- calculation handles instance mismatches.
-                local zoneFiltered = false -- Disabled: autoLogic and zone ~= pZone and zone ~= pMap
-                if debugCollect then
-                    print(string.format("        zone=%s filtered=%s (pZone=%s pMap=%s)", tostring(zone), tostring(zoneFiltered), tostring(pZone), tostring(pMap)))
-                end
-                if not zoneFiltered then
-                    local uiMapId = _GetUiMapIdForZone(zone)
-                    for _, spawn in pairs(spawns) do
-                        if debugCollect then
-                            print(string.format("          spawn=(%.1f,%.1f) uiMapId=%s", spawn[1], spawn[2], tostring(uiMapId)))
-                        end
-                        if uiMapId then
-                            local tX, tY, tInst = HBD:GetWorldCoordinatesFromZone(spawn[1] / 100.0, spawn[2] / 100.0, uiMapId)
-                            if tX and tY and tInst then
-                                local dist = HBD:GetWorldDistance(tInst, pX, pY, tX, tY)
-                                if dist then
-                                    if tInst ~= pInst then
-                                        dist = 500000 + dist * 100
-                                    end
-                                    if debugCollect then
-                                        print(string.format("            ADDED dist=%.0f", dist))
-                                    end
-                                    _AddArrowTarget(
-                                        spawn[1],
-                                        spawn[2],
-                                        uiMapId,
-                                        quest.name,
-                                        quest.level,
-                                        ResolveIconTexture(objective.Icon) or ResolveIconTexture(spawnData and spawnData.Icon),
-                                        tX,
-                                        tY,
-                                        tInst,
-                                        dist
-                                    )
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-    end
+    _ScanCachedSpawns(_GetObjectiveCache(objective), quest, nil)
 end
 
--- Gather all objectives from tracked quests and sort by distance
-function QuestieArrow:UpdateNearestTargets()
+-- Gather all objectives from tracked quests and keep the nearest.
+-- budgetMs: run inside a coroutine and yield after that many milliseconds (the periodic scan); nil scans at once.
+function QuestieArrow:UpdateNearestTargets(budgetMs)
     -- Don't override manual targets with auto-updates
     if hasManualTarget then
         return
     end
 
-    sortedTargets = {}
-
     if not Questie.db or not Questie.db.char then
+        sortedTargets = {}
         return
     end
 
     local playerX, playerY, playerInstance = HBD:GetPlayerWorldPosition()
     if not playerX or not playerY or not playerInstance then
+        sortedTargets = {}
         return
     end
+
+    -- A direct scan can run while the periodic one is paused: keep the paused scan's state
+    local outerBest, outerBudget = scanBest, scanBudgetMs
+    scanBest, scanBudgetMs = nil, budgetMs
+    scanSliceStart, scanSteps = debugprofilestop(), 0
 
     local tracked = Questie.db.char.TrackedQuests or {}
     local hasTracked = next(tracked) ~= nil
@@ -1252,7 +1295,22 @@ function QuestieArrow:UpdateNearestTargets()
 
     if QuestiePlayer and QuestiePlayer.currentQuestlog then
         local debugCollect = Questie and Questie.db and Questie.db.profile and Questie.db.profile.debugArrow
+        -- A snapshot: the quest log may change while the scan is paused
+        local questIds, quests = {}, {}
         for questId, quest in pairs(QuestiePlayer.currentQuestlog) do
+            questIds[#questIds + 1] = questId
+            quests[#quests + 1] = quest
+        end
+        for index = 1, #questIds do
+            local questId, quest = questIds[index], quests[index]
+            if budgetMs and debugprofilestop() - scanSliceStart > budgetMs then
+                coroutine.yield()
+                scanSliceStart = debugprofilestop()
+                -- A direct scan in between may have replaced the helpers' shared context
+                _arrow_playerX, _arrow_playerY, _arrow_playerInstance = playerX, playerY, playerInstance
+                _arrow_usingAutoLogic = usingAutoLogic
+                _arrow_playerZoneId, _arrow_playerUiMapId = playerZoneId, playerUiMapId
+            end
             if debugCollect then
                 print(string.format("Processing questId=%d type=%s", questId, type(quest)))
             end
@@ -1287,8 +1345,11 @@ function QuestieArrow:UpdateNearestTargets()
         end
     end
 
-    -- Sort by distance
-    table.sort(sortedTargets, _SortTargetByDistance)
+    -- A manual target set while the scan was paused wins
+    if not hasManualTarget then
+        sortedTargets = { scanBest }
+    end
+    scanBest, scanBudgetMs = outerBest, outerBudget
 end
 
 function QuestieArrow:Refresh()
@@ -1303,7 +1364,11 @@ function QuestieArrow:Refresh()
     end
 
     QuestieArrow:UpdateNearestTargets()
+    QuestieArrow:ShowNearestTarget()
+end
 
+-- Show or hide the arrow for sortedTargets[1] (after a scan)
+function QuestieArrow:ShowNearestTarget()
     EnsureArrowFrame()
     EnsureObjectiveFrame()
 
