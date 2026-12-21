@@ -555,6 +555,7 @@ function QuestieCompat.C_Map.GetPlayerMapPosition(uiMapID, unitToken)
 
     if uiMapID and QuestieCompat.UiMapData and QuestieCompat.UiMapData[uiMapID] then
         local originalMapAreaID = GetCurrentMapAreaID()
+        local originalContinent, originalZone = GetCurrentMapContinent(), GetCurrentMapZone()
         local originalDungeonLevel = GetCurrentMapDungeonLevel and GetCurrentMapDungeonLevel() or 0
         local mapID = QuestieCompat.UiMapData[uiMapID].mapID
         local dungeonLevel = QuestieCompat.Round(math.mod(mapID, 1) * 10)
@@ -572,7 +573,9 @@ function QuestieCompat.C_Map.GetPlayerMapPosition(uiMapID, unitToken)
                 SetDungeonMapLevel(originalDungeonLevel)
             end
         else
-            SetMapToCurrentZone()
+            -- the World (continent 0) and Cosmic (-1) maps have no area id: going back to the player's zone here
+            -- dragged an open world map back to it on every position update
+            SetMapZoom(originalContinent, originalZone)
         end
 
         return { uiMapID = uiMapID, x = x, y = y }, uiMapID
